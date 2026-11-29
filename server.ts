@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,6 +23,8 @@ import {
   rankRecommendations,
   scoreQueueCandidate,
 } from './src/engine/acousticEngine';
+import { validateAdminTrackUpload } from './src/engine/prdEngine';
+import { LoungeActionError, LoungeGateway } from './src/services/loungeGateway';
 import type {
   AcousticProfile,
   CandidateScoreBreakdown,
@@ -34,6 +38,7 @@ import type {
   Track,
   UserPreferences,
   UserProfile,
+  UserRole,
 } from './src/types/dj';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -128,6 +133,7 @@ const CURATED_MIXES: CuratedMix[] = [
 // Persistent local SQLite database (WAL mode, parameterized queries)
 const SQLITE_DB_PATH = path.resolve(__dirname, 'data', 'spotify-dj.sqlite');
 const store = new SqliteDJStore(SQLITE_DB_PATH);
+const loungeGateway = new LoungeGateway(store, true);
 
 interface AuthRequest extends Request {
   authUser?: HydratedUser;
@@ -163,6 +169,31 @@ function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void 
   req.authUser = found;
   req.authToken = token;
   next();
+}
+
+function requireRole(...allowed: UserRole[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!allowed.includes(user.profile.role)) {
+      res.status(403).json({
+        error: `Forbidden: requires ${allowed.join(' or ')} role (current role: ${user.profile.role}).`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function handleLoungeRouteError(res: Response, err: unknown): void {
+  if (err instanceof LoungeActionError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  res.status(500).json({ error: 'Unexpected DJ Lounge engine error.' });
 }
 
 // Live Shared DJ Deck & Queue State
@@ -201,10 +232,11 @@ let commentary: DJCommentary = {
 const sseClients = new Set<Response>();
 
 function computeSessionState(user: HydratedUser = store.getDemoUser()): SessionState {
+  const allTracks = store.getAllTracks();
   const exclude = new Set<string>([currentTrack.id, ...queue.map((t) => t.id)]);
   const recentIds = new Set<string>(user.historyEntries.slice(0, 6).map((h) => h.track.id));
   const recommendations = rankRecommendations(
-    TRACK_CATALOG,
+    allTracks,
     currentTrack,
     exclude,
     profile,
@@ -411,8 +443,16 @@ async function startServer(): Promise<void> {
     res.json({ token, user: stored.profile });
   });
 
-  app.post('/api/auth/demo', (_req: Request, res: Response) => {
-    const demo = store.getDemoUser();
+  app.post('/api/auth/demo', (req: Request, res: Response) => {
+    const requestedRole = typeof req.body?.role === 'string' ? req.body.role : 'host';
+    const roleUserMap: Record<string, string> = {
+      host: 'usr-demo-01',
+      admin: 'usr-admin-01',
+      co_dj: 'usr-codj-01',
+      listener: 'usr-listener-01',
+    };
+    const targetId = roleUserMap[requestedRole] ?? 'usr-demo-01';
+    const demo = store.getUserById(targetId) ?? store.getDemoUser();
     const token = store.issueSessionToken(demo.profile.id);
     res.json({ token, user: demo.profile });
   });
@@ -497,7 +537,7 @@ async function startServer(): Promise<void> {
   // ==================== CATALOG, MIXES, FAVORITES & HISTORY ====================
 
   app.get('/api/catalog', (_req: Request, res: Response) => {
-    res.json({ tracks: TRACK_CATALOG, mixes: CURATED_MIXES });
+    res.json({ tracks: store.getAllTracks(), mixes: CURATED_MIXES });
   });
 
   app.get('/api/session', (req: Request, res: Response) => {
@@ -508,7 +548,7 @@ async function startServer(): Promise<void> {
   app.post('/api/favorites/toggle', (req: Request, res: Response) => {
     const { user } = resolveAuthUser(req);
     const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
-    if (!TRACK_BY_ID[trackId]) {
+    if (!store.getTrackById(trackId)) {
       res.status(400).json({ error: 'Invalid trackId.' });
       return;
     }
@@ -554,7 +594,7 @@ async function startServer(): Promise<void> {
     const { user } = resolveAuthUser(req);
     const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
     const source = (req.body?.source as HistoryEntry['source']) || 'deck';
-    const next = TRACK_BY_ID[trackId];
+    const next = store.getTrackById(trackId);
     if (!next) {
       res.status(400).json({ error: 'Invalid or unknown trackId.' });
       return;
@@ -670,7 +710,7 @@ async function startServer(): Promise<void> {
     const { user } = resolveAuthUser(req);
     const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
     const position = req.body?.position === 'next' ? 'next' : 'end';
-    const track = TRACK_BY_ID[trackId];
+    const track = store.getTrackById(trackId);
 
     if (!track) {
       res.status(400).json({ error: 'Invalid or unknown trackId.' });
@@ -1168,6 +1208,176 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // ==================== PRD v1 COLLABORATIVE DJ LOUNGE, RAG, ADMIN & ANALYTICS ====================
+
+  app.get('/api/v1/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      service: 'Spotify AI DJ Studio Engine',
+      database: 'SQLite WAL',
+      websocketPath: '/ws/lounge',
+      activeLounges: loungeGateway.listLounges().length,
+      wsConnections: loungeGateway.getConnectedSocketCount(),
+      catalogTracks: store.getAllTracks().length,
+      ts: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/v1/tracks/:trackId/acoustic-profile', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.trackId) ? req.params.trackId[0] : req.params.trackId;
+    const track = store.getTrackById(String(rawId ?? '').trim());
+    if (!track) {
+      res.status(404).json({ error: 'Track acoustic profile not found.' });
+      return;
+    }
+    res.json({
+      trackId: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      genre: track.genre,
+      bpm: track.bpm,
+      camelotKey: track.camelotKey,
+      musicalKey: track.musicalKey,
+      energy: track.energy,
+      danceability: track.danceability,
+      valence: track.valence,
+      acousticness: track.acousticness,
+      instrumentalness: track.instrumentalness,
+      timeline: track.timeline ?? [],
+    });
+  });
+
+  app.post(
+    '/api/v1/admin/tracks',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthRequest, res: Response) => {
+      const newId = `trk-adm-${crypto.randomBytes(3).toString('hex')}`;
+      const validation = validateAdminTrackUpload(req.body ?? {}, newId);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+      const saved = store.saveCustomTrack(validation.track, req.authUser!.profile.id);
+      res.status(201).json({ track: saved, catalogCount: store.getAllTracks().length });
+    },
+  );
+
+  app.get('/api/v1/lounges', (_req: Request, res: Response) => {
+    res.json({ lounges: loungeGateway.listLounges() });
+  });
+
+  app.post('/api/v1/lounges', requireAuth, (req: AuthRequest, res: Response) => {
+    try {
+      const lounge = loungeGateway.createLounge(req.authUser!, req.body ?? {});
+      res.status(201).json({ lounge });
+    } catch (err) {
+      handleLoungeRouteError(res, err);
+    }
+  });
+
+  app.post('/api/v1/lounges/join', requireAuth, (req: AuthRequest, res: Response) => {
+    try {
+      const target =
+        typeof req.body?.inviteCode === 'string' && req.body.inviteCode.trim()
+          ? req.body.inviteCode.trim()
+          : typeof req.body?.loungeId === 'string'
+            ? req.body.loungeId.trim()
+            : '';
+      if (!target) {
+        res.status(400).json({ error: 'Provide an inviteCode or loungeId.' });
+        return;
+      }
+      const lounge = loungeGateway.joinLounge(req.authUser!, target);
+      res.json({ lounge });
+    } catch (err) {
+      handleLoungeRouteError(res, err);
+    }
+  });
+
+  app.get('/api/v1/lounges/:id', (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const lounge = loungeGateway.getLounge(String(rawId ?? '').trim());
+    if (!lounge) {
+      res.status(404).json({ error: 'DJ Lounge not found.' });
+      return;
+    }
+    res.json({ lounge });
+  });
+
+  app.post('/api/v1/lounges/:id/end', requireAuth, (req: AuthRequest, res: Response) => {
+    try {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const lounge = loungeGateway.endLounge(String(rawId ?? '').trim(), req.authUser!);
+      res.json({ lounge });
+    } catch (err) {
+      handleLoungeRouteError(res, err);
+    }
+  });
+
+  app.post('/api/v1/lounges/:id/ai/segue', requireAuth, (req: AuthRequest, res: Response) => {
+    try {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const result = loungeGateway.triggerAiSegue(String(rawId ?? '').trim(), req.authUser!);
+      res.json(result);
+    } catch (err) {
+      handleLoungeRouteError(res, err);
+    }
+  });
+
+  app.post('/api/v1/lounges/:id/ai/ask', requireAuth, (req: AuthRequest, res: Response) => {
+    try {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const question = typeof req.body?.question === 'string' ? req.body.question : '';
+      const result = loungeGateway.askGroundedAiDj(
+        String(rawId ?? '').trim(),
+        req.authUser!,
+        question,
+      );
+      res.json(result);
+    } catch (err) {
+      handleLoungeRouteError(res, err);
+    }
+  });
+
+  app.get('/api/v1/analytics/lounges', (req: Request, res: Response) => {
+    const { user } = resolveAuthUser(req);
+    loungeGateway.flushPendingEvents();
+    const analytics = store.getLoungeAnalytics(20);
+    const interactionCounts = store.getInteractionTrackCounts(user.profile.id);
+    const allTracks = store.getAllTracks();
+    const exclude = new Set<string>([currentTrack.id]);
+    const contentRecs = rankRecommendations(
+      allTracks,
+      currentTrack,
+      exclude,
+      profile,
+      6,
+      user.profile.preferences,
+      user.favoriteIds,
+    );
+
+    // Hybrid blend: acoustic match + collaborative interaction signals
+    const hybridRecommendations = contentRecs
+      .map((rec) => {
+        const boost = Math.min(12, (interactionCounts[rec.track.id] ?? 0) * 3);
+        return {
+          ...rec,
+          matchScore: Math.min(99, rec.matchScore + boost),
+          interactionSignal: interactionCounts[rec.track.id] ?? 0,
+        };
+      })
+      .sort((a, b) => b.matchScore - a.matchScore);
+
+    res.json({
+      analytics,
+      hybridRecommendations,
+      catalogCount: allTracks.length,
+      wsConnections: loungeGateway.getConnectedSocketCount(),
+    });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(__dirname, 'dist');
 
@@ -1185,8 +1395,12 @@ async function startServer(): Promise<void> {
   }
 
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Spotify AI DJ Engine server listening on http://localhost:${PORT}`);
+  const httpServer = http.createServer(app);
+  loungeGateway.attachWebSocket(httpServer);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Spotify AI DJ Engine HTTP + WebSocket server listening on http://localhost:${PORT} (ws: /ws/lounge)`,
+    );
   });
 }
 
