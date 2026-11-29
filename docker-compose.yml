@@ -1,0 +1,39 @@
+services:
+  python-fastapi:
+    build:
+      context: ./services/python-fastapi
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  java-spring-boot:
+    build:
+      context: ./services/java-spring-boot
+    ports:
+      - "8080:8080"
+    environment:
+      - PYTHON_INTELLIGENCE_URL=http://python-fastapi:8000
+    depends_on:
+      - python-fastapi
+    restart: unless-stopped
+
+  node-realtime-gateway:
+    build:
+      context: .
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - SPRING_BOOT_URL=http://java-spring-boot:8080
+      - PYTHON_INTELLIGENCE_URL=http://python-fastapi:8000
+    volumes:
+      - sqlite_data:/app/data
+    depends_on:
+      - java-spring-boot
+      - python-fastapi
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:

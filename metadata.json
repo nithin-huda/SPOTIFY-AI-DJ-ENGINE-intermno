@@ -1,0 +1,6 @@
+{
+  "name": "Spotify AI DJ Engine",
+  "description": "Real-Time Queue & Acoustic Intelligence Platform for harmonic mixing, live recommendation streaming, and AI DJ curation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        function isExtErr(msg, file, stack) {
+          var m = String(msg || '').toLowerCase();
+          var f = String(file || '').toLowerCase();
+          var s = String(stack || '').toLowerCase();
+          return (
+            f.indexOf('chrome-extension://') === 0 ||
+            f.indexOf('moz-extension://') === 0 ||
+            f.indexOf('safari-web-extension://') === 0 ||
+            s.indexOf('chrome-extension://') !== -1 ||
+            s.indexOf('moz-extension://') !== -1 ||
+            s.indexOf('safari-web-extension://') !== -1 ||
+            m.indexOf('failed to connect to metamask') !== -1 ||
+            s.indexOf('failed to connect to metamask') !== -1
+          );
+        }
+        window.addEventListener(
+          'error',
+          function (e) {
+            var st = e && e.error && e.error.stack ? e.error.stack : '';
+            if (isExtErr(e && e.message, e && e.filename, st)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (e) {
+            var r = e && e.reason;
+            var msg = r && typeof r === 'object' && 'message' in r ? r.message : String(r || '');
+            var st = r && typeof r === 'object' && 'stack' in r ? r.stack : '';
+            if (isExtErr(msg, '', st)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <title>Spotify AI DJ Engine — Real-Time Queue & Acoustic Intelligence</title>
+    <meta
+      name="description"
+      content="Real-Time Queue & Acoustic Intelligence Platform for harmonic mixing, live recommendation streaming, and AI DJ curation."
+    />
+    <meta property="og:title" content="Spotify AI DJ Engine" />
+    <meta
+      property="og:description"
+      content="Real-Time Queue & Acoustic Intelligence Platform for harmonic mixing, live recommendation streaming, and AI DJ curation."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#0B0D10] text-[#F4F6F8] antialiased selection:bg-[#1DB954]/30 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
