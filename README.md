@@ -1,20 +1,29 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# Spotify AI DJ Engine
 
-# Run and deploy your AI Studio app
+An interactive DJ workspace for discovering tracks, building smoother queues, and collaborating in live DJ lounges. It combines a React interface with a Node.js real-time gateway, persistent SQLite storage, and optional Java and Python intelligence services.
 
-This contains everything you need to run your app locally.
+## Features
 
-View your app in AI Studio: https://ai.studio/apps/b1bd7887-6862-406f-be77-46d8f40199fc
+- Acoustic-aware queue generation and track recommendations
+- BPM, energy, and harmonic transition analysis
+- Live DJ lounge playback state and WebSocket updates
+- Demo roles for hosts, admins, co-DJs, and listeners
+- Persistent local state backed by SQLite
+- Optional Gemini-powered DJ features
 
-## Run Locally
+## Technology
 
-**Prerequisites:**  Node.js
+- React, TypeScript, and Vite
+- Express and WebSocket on Node.js
+- SQLite for local persistence
+- Python FastAPI and Java Spring Boot service integrations
+- Gemini API for AI-powered DJ features
 
+## Run locally
+
+**Prerequisite:** Node.js 24.12+ recommended.
 
 1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+
+   ```sh
+   npm install --legacy-peer-deps
